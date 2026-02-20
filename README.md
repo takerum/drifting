@@ -16,9 +16,7 @@ That's it — the entire training script is a single file (`train_drifting.py`),
 
 All experiments use `CUDA_VISIBLE_DEVICES` to pick a GPU, then `--gpu 0` to tell PyTorch to use device 0 (which maps to whichever physical GPU you selected). Adjust `CUDA_VISIBLE_DEVICES` for your setup.
 
-### With unit-direction normalization (default)
-
-This normalizes the displacement vectors in V to unit length before weighting. The kernel still uses the raw distance for softmax weights, but the drift direction has constant magnitude regardless of how far apart points are.
+### Baseline (entropy method with distance normalization)
 
 ```bash
 DATASETS="gaussian_mixture checkerboard swiss_roll moons rings pinwheel"
@@ -26,78 +24,96 @@ DATASETS="gaussian_mixture checkerboard swiss_roll moons rings pinwheel"
 for ds in $DATASETS; do
     CUDA_VISIBLE_DEVICES=4 python train_drifting.py \
         --gpu 0 \
+        --method entropy --norm_dist \
         --dataset $ds \
         --steps 5000 \
         --tau 0.3 \
-        --lr 0.01 \
-        --output_dir outputs/unit_dir_5k/$ds
+        --lr 1e-3 \
+        --batch_size 1024 --n_pos 1024 \
+        --output_dir outputs/baseline/$ds
 done
 ```
 
-### Without unit-direction normalization
+### With learnable phi (feature map)
 
-This is the original formulation from the paper — V uses raw displacement vectors `(y - x)`, so nearby matches produce smaller drift than far ones.
+Phi lifts all points into a learned feature space. The drifting field is computed entirely in phi-space, while visualization uses the raw 2D generator output.
 
 ```bash
 for ds in $DATASETS; do
     CUDA_VISIBLE_DEVICES=4 python train_drifting.py \
         --gpu 0 \
+        --method entropy --norm_dist \
+        --use_phi --phi_dim 32 --phi_loss v_norm \
         --dataset $ds \
         --steps 5000 \
         --tau 0.3 \
-        --lr 0.01 \
-        --no_unit_dir \
-        --output_dir outputs/no_norm_5k/$ds
+        --lr 1e-3 \
+        --batch_size 1024 --n_pos 1024 \
+        --output_dir outputs/phi_vnorm/$ds
 done
 ```
 
-### Expected results (5000 steps, lr=0.01, tau=0.3)
+### Phi options
 
-**With unit-direction:**
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--use_phi` | off | Enable learnable phi |
+| `--phi_dim` | 32 | Feature space dimension |
+| `--phi_hidden_dim` | 256 | Phi MLP hidden dim |
+| `--phi_n_layers` | 3 | Phi MLP layers |
+| `--phi_lr` | same as `--lr` | Separate LR for phi (optional) |
+| `--phi_iters` | 1 | Phi update steps per generator step |
+| `--no_phi_norm` | off | Disable spherical normalization of phi output |
+| `--phi_loss` | `v_norm` | Phi training objective (see below) |
 
-| Dataset           | Final Loss | mean\|V\| |
-|-------------------|-----------|-----------|
-| gaussian_mixture  | ~0.009    | ~0.11     |
-| moons             | ~0.014    | ~0.15     |
-| swiss_roll        | ~0.015    | ~0.15     |
-| checkerboard      | ~0.019    | ~0.17     |
-| pinwheel          | ~0.022    | ~0.18     |
-| rings             | ~0.028    | ~0.20     |
+### Phi loss functions
 
-**Without unit-direction (`--no_unit_dir`):**
+| `--phi_loss` | Description |
+|--------------|-------------|
+| `v_norm` | Maximize ‖V‖² — phi learns a space where the drifting field is large |
+| `dv` | Donsker-Varadhan — bounded by τ·D_KL(p‖q), uses log-partition |
+| `contrastive` | InfoNCE — joint softmax over data + generated candidates |
+| `pos_witness` | Maximize witness Φ at data points |
+| `witness` | Maximize witness gap E_p[Φ] − E_q[Φ] |
 
-| Dataset           | Final Loss | mean\|V\| |
-|-------------------|-----------|-----------|
-| gaussian_mixture  | ~0.0004   | ~0.02     |
-| moons             | ~0.001    | ~0.04     |
-| checkerboard      | ~0.001    | ~0.05     |
-| pinwheel          | ~0.003    | ~0.07     |
-| rings             | ~0.003    | ~0.06     |
-| swiss_roll        | ~0.004    | ~0.08     |
+### Drifting field methods
 
-Without unit-direction normalization achieves 5-50x lower loss. The unit-direction variant hits a floor because V never shrinks as samples approach their targets.
+```bash
+# Algorithm 2 (double softmax, cross-weighting)
+python train_drifting.py --method alg2 ...
+
+# Entropy-regularized (single softmax, simpler)
+python train_drifting.py --method entropy ...
+
+# Sinkhorn OT coupling
+python train_drifting.py --method sinkhorn --sinkhorn_iters 20 ...
+```
 
 ## Outputs
 
 Each run produces in its output directory:
-- `final_result.png` — 2x2 panel: generated vs real scatter, drift field quiver, loss curve, distance histogram
+- `final_result.png` — 2x2 panel: generated vs real scatter, drift field (or phi-space scatter), loss curve, density histogram
 - `training_animation.gif` — animated training progression
 - `loss_curve.png` — standalone loss plot
-- `generator.pt` — saved model checkpoint
+- `generator.pt` — saved model checkpoint (includes phi state_dict when `--use_phi`)
 
-## Other options worth knowing
+## LR/Tau Sweeps
+
+Sweep scripts are in `scripts/`. Each sweeps over 13 LRs × 5 taus × 3 datasets (moons, pinwheel, rings), running 6 jobs in parallel:
 
 ```bash
-# EMA target network (experimental, helps for modal distributions)
-python train_drifting.py --use_ema --ema_decay 0.9 ...
+bash scripts/run_lr_tau_sweep_phi3.sh   # phi_dim=32, v_norm
+bash scripts/run_lr_tau_sweep_phi6.sh   # phi_dim=32, pos_witness
+bash scripts/run_lr_tau_sweep_phi7.sh   # phi_dim=32, witness
+```
 
-# Available datasets
-python train_drifting.py --dataset {checkerboard,swiss_roll,moons,rings,gaussian_mixture,pinwheel}
+Collect results:
+```bash
+python scripts/collect_lr_tau_sweep_phi.py
 ```
 
 ## Pitfalls
 
-- **Don't run too many jobs in parallel on one GPU.** Running 6 training processes simultaneously on a single GPU can cause CUDA OOM. Stick to 2-3 at a time, or run sequentially with the loop above.
-- **tau=0.3 is tuned for these 2D datasets.** The paper doesn't specify tau for toy experiments. We found 0.1 is too sharp (mode collapse), 0.5 is too smooth. 0.3 works well across all 6 datasets.
-- **lr=0.01 with cosine schedule.** The default lr in the script is 0.001, but 0.01 converges faster for these toy datasets. The cosine annealing schedule decays it to 0 by the final step.
-- **Losses are stochastic.** Exact numbers will vary between runs due to random data generation and initialization. The relative ordering and order of magnitude should be consistent.
+- **Don't run too many jobs in parallel on one GPU.** 6 concurrent processes per GPU is the tested maximum; reduce if you hit OOM.
+- **tau=0.3 works well for 2D datasets.** 0.1 is too sharp (mode collapse), 0.5 too smooth.
+- **Losses are stochastic.** Exact numbers vary between runs. Relative ordering and magnitude should be consistent.
