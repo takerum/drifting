@@ -265,9 +265,14 @@ def entropy_regularized_drifting(
     N_pos = y_pos.shape[0]
     N_neg = y_neg.shape[0]
 
-    # Pairwise distances
-    dist_pos = torch.cdist(x, y_pos)  # [N, N_pos]
-    dist_neg = torch.cdist(x, y_neg)  # [N, N_neg]
+    diff_pos = y_pos.unsqueeze(0) - x.unsqueeze(1)  # [N, N_pos, D]
+    diff_neg = y_neg.unsqueeze(0) - x.unsqueeze(1)  # [N, N_neg, D]
+    dist_pos = diff_pos.norm(dim=-1)
+    dist_neg = diff_neg.norm(dim=-1)
+
+    if unit_direction:
+        diff_pos = diff_pos / (dist_pos.unsqueeze(-1) + 1e-8)
+        diff_neg = diff_neg / (dist_neg.unsqueeze(-1) + 1e-8)
 
     # Optional feature normalization (Eq. 18-22)
     if norm_dist:
@@ -279,16 +284,6 @@ def entropy_regularized_drifting(
         tau_eff = tau * math.sqrt(D)
     else:
         tau_eff = tau
-
-
-    diff_pos = y_pos.unsqueeze(0) - x.unsqueeze(1)  # [N, N_pos, D]
-    diff_neg = y_neg.unsqueeze(0) - x.unsqueeze(1)  # [N, N_neg, D]
-    dist_pos = diff_pos.norm(dim=-1)
-    dist_neg = diff_neg.norm(dim=-1)
-
-    if unit_direction:
-        diff_pos = diff_pos / (dist_pos.unsqueeze(-1) + 1e-8)
-        diff_neg = diff_neg / (dist_neg.unsqueeze(-1) + 1e-8)
 
     if squared_dist:
         log_K_pos = -dist_pos.square() * 2 / tau_eff  # [N, N_pos]
