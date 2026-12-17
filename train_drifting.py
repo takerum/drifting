@@ -176,6 +176,7 @@ def compute_drifting_field(
     tau: float = 0.1,
     unit_direction: bool = True,
     norm_dist: bool = False,
+    **kwargs,
 ) -> torch.Tensor:
     """
     Compute drifting field V following Algorithm 2 of the paper.
